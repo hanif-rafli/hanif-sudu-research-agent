@@ -445,3 +445,82 @@ def test_cross_restart_sqlite_persistence_and_turn2_shortcut(tmp_path: Path) -> 
 
     meta_store.delete_thread("session-42")
     assert meta_store.list_threads() == []
+
+
+def test_responder_citation_postprocessing_url_dedup_and_zero_citation_turn() -> None:
+    """Graph canonicalizes/deduplicates web URLs, hyperlinks citations, strips hallucinations, and omits Sources when uncited."""
+    call_idx = 0
+
+    def duplicate_utm_ddgs(_q: str, _k: int, _t: float) -> list[dict[str, str]]:
+        return [
+            {
+                "title": "ERP Trends 2026",
+                "url": "https://example.com/erp-2026/?utm_source=ddg#top",
+                "snippet": "Cloud ERP platforms adopt agentic workflows.",
+            },
+            {
+                "title": "ERP Trends 2026 Duplicate",
+                "url": "https://example.com/erp-2026",
+                "snippet": "Duplicate tracking-free URL.",
+            },
+        ]
+
+    def planner_fn(msgs):
+        # Turn 1 researches; Turn 2 shortcuts conversationally.
+        user_turns = [m for m in msgs if m.type == "human"]
+        if len(user_turns) <= 1 and "Just confirm" not in extract_message_text(msgs[-1].content):
+            return ResearchPlan(needs_research=True, sub_questions=["ERP trends"])
+        return ResearchPlan(needs_research=False, sub_questions=[])
+
+    def researcher_fn(_msgs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "c_web", "name": "web_search", "args": {"query": "ERP trends 2026", "max_results": 2}}
+                ],
+            )
+        return AIMessage(content="Web search complete.")
+
+    resp_turn = 0
+
+    def responder_fn(_msgs):
+        nonlocal resp_turn
+        resp_turn += 1
+        if resp_turn == 1:
+            return AIMessage(
+                content="Cloud ERP uses agentic workflows [S1] and unverified claim [S99]."
+            )
+        return AIMessage(
+            content="Sure, let me know what topic you want next.\n\n### Sources\n- None"
+        )
+
+    llm = FakeResearchLLM(
+        planner_fn=planner_fn,
+        researcher_fn=researcher_fn,
+        responder_fn=responder_fn,
+    )
+    registry = _make_registry(ddgs_fn=duplicate_utm_ddgs)
+
+    with create_checkpointer("memory") as cp:
+        graph = build_research_graph(llm, registry, checkpointer=cp, llm_retry_policy=FAST_RETRY_POLICY)
+        list(run_research_turn(graph, "t-cite", "What are 2026 ERP trends?"))
+        state1 = graph.get_state({"configurable": {"thread_id": "t-cite"}}).values
+
+        # Canonical URL deduplication collapses tracking/fragment variants into one source.
+        assert len(state1["sources"]) == 1
+        assert state1["sources"][0]["location"] == "https://example.com/erp-2026"
+        reply1 = extract_message_text(state1["messages"][-1].content)
+        assert "[[S1]](https://example.com/erp-2026)" in reply1
+        assert "[S99]" not in reply1
+        assert "### Sources" in reply1
+        assert "[ERP Trends 2026](https://example.com/erp-2026)" in reply1
+        assert any("[CITATION_SANITIZED]" in e for e in state1["error_log"])
+
+        list(run_research_turn(graph, "t-cite", "Just confirm you can help with cars."))
+        state2 = graph.get_state({"configurable": {"thread_id": "t-cite"}}).values
+        reply2 = extract_message_text(state2["messages"][-1].content)
+        assert "### Sources" not in reply2
+        assert reply2 == "Sure, let me know what topic you want next."

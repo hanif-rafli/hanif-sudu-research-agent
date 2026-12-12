@@ -3,9 +3,11 @@
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from src.persistence import ThreadMetadata
+from src.state import SourceRecord
 from src.ui_helpers import (
     extract_conversation_turns,
     format_trace_label,
+    partition_sources_by_citation,
     resolve_active_thread_id,
 )
 
@@ -101,3 +103,24 @@ def test_resolve_active_thread_id_respects_query_param_and_history() -> None:
     forced = resolve_active_thread_id("ui-older", saved, force_new=True)
     assert forced.startswith("ui-")
     assert forced != "ui-older"
+
+
+def test_partition_sources_by_citation_separates_cited_and_uncited_in_order() -> None:
+    """TurnView records cited IDs and partition_sources_by_citation preserves source ordering."""
+    messages = [
+        HumanMessage(content="Explain OEE and 2026 AI trends."),
+        AIMessage(
+            content="OEE is 85% [S1] and AI agents automate ERP [[S3]](https://example.com/ai)."
+        ),
+    ]
+    turns = extract_conversation_turns(messages)
+    assert turns[0].cited_source_ids == ("S1", "S3")
+
+    sources: list[SourceRecord] = [
+        {"id": "S1", "tool": "search_knowledge_base", "title": "MES", "location": "mes.md § OEE", "snippet": "..."},
+        {"id": "S2", "tool": "search_knowledge_base", "title": "WMS", "location": "wms.md § KPI", "snippet": "..."},
+        {"id": "S3", "tool": "web_search", "title": "AI Trends", "location": "https://example.com/ai", "snippet": "..."},
+    ]
+    cited, uncited = partition_sources_by_citation(sources, turns)
+    assert [s["id"] for s in cited] == ["S1", "S3"]
+    assert [s["id"] for s in uncited] == ["S2"]

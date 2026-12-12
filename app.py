@@ -12,18 +12,21 @@ from typing import Any
 
 import streamlit as st
 
+from src.citations import extract_domain
 from src.config import ConfigurationError, Settings, build_llm, load_settings
 from src.errors import classify_error
 from src.graph import build_research_graph, run_research_turn
 from src.nodes import extract_message_text
 from src.persistence import PersistenceError, ThreadMetadataStore, create_checkpointer
-from src.retrieval import BM25Retriever
+from src.retrieval import BM25Retriever, KnowledgeBaseError, KnowledgeBaseManager
 from src.state import SourceRecord
 from src.tools import ToolRegistry, build_default_tool_registry
 from src.ui_helpers import (
+    TurnView,
     extract_conversation_turns,
     format_trace_label,
     new_thread_id,
+    partition_sources_by_citation,
     resolve_active_thread_id,
 )
 
@@ -120,14 +123,22 @@ def _render_notice(title: str, lines: list[str]) -> None:
 
 
 @st.cache_resource
-def _load_runtime_resources() -> tuple[Settings, ToolRegistry, Any]:
-    """Initialize settings, BM25 retriever, tool registry, and Gemini client once per process.
+def _load_runtime_resources() -> (
+    tuple[Settings, BM25Retriever, KnowledgeBaseManager, ToolRegistry, Any]
+):
+    """Initialize settings, BM25 retriever, KB manager, tool registry, and Gemini client.
 
     Caching ``ToolRegistry`` preserves the thread-safe ``TTLCache`` and per-backend
-    ``CircuitBreaker`` state across Streamlit script reruns.
+    ``CircuitBreaker`` state across Streamlit script reruns, while sharing the live
+    ``BM25Retriever`` instance so uploads and deletions take effect immediately.
     """
     settings = load_settings(require_api_key=True)
-    retriever = BM25Retriever(settings.knowledge_base_dir)
+    retriever = BM25Retriever(settings.knowledge_base_dir, settings.user_kb_dir)
+    kb_manager = KnowledgeBaseManager(
+        settings.knowledge_base_dir,
+        settings.user_kb_dir,
+        retriever,
+    )
     registry = build_default_tool_registry(
         retriever,
         tavily_api_key=settings.tavily_api_key,
@@ -135,7 +146,7 @@ def _load_runtime_resources() -> tuple[Settings, ToolRegistry, Any]:
         timeout_seconds=settings.tool_timeout_seconds,
     )
     llm = build_llm(settings)
-    return settings, registry, llm
+    return settings, retriever, kb_manager, registry, llm
 
 
 def _load_thread_state(
@@ -151,12 +162,37 @@ def _load_thread_state(
         return dict(snapshot.values) if snapshot and snapshot.values else {}
 
 
+def _render_source_entry(src: SourceRecord) -> None:
+    """Render one sidebar source record with domain, clickable link, and collapsed excerpt."""
+    st.markdown(f"**[{src['id']}] {src['title']}**")
+    loc = src["location"]
+    if loc.startswith(("http://", "https://")):
+        domain = extract_domain(loc)
+        if domain:
+            st.markdown(
+                f'<div class="source-meta">{html.escape(domain)}</div>',
+                unsafe_allow_html=True,
+            )
+        st.markdown(f"[{loc}]({loc})")
+    else:
+        st.markdown(
+            f'<div class="source-meta">{html.escape(loc)}</div>',
+            unsafe_allow_html=True,
+        )
+    if src.get("snippet"):
+        with st.expander("Excerpt", expanded=False):
+            st.write(src["snippet"])
+
+
 def _render_sidebar(
     meta_store: ThreadMetadataStore,
+    retriever: BM25Retriever,
+    kb_manager: KnowledgeBaseManager,
     active_thread_id: str,
     sources: list[SourceRecord],
+    turns: list[TurnView],
 ) -> None:
-    """Render the monochrome sidebar with SQLite threads and verified sources."""
+    """Render the monochrome sidebar with threads, KB management, and partitioned sources."""
     with st.sidebar:
         if st.button("+ New Thread", key="new_thread_btn"):
             fresh_id = new_thread_id()
@@ -168,7 +204,10 @@ def _render_sidebar(
         saved_ids = {item.thread_id for item in threads}
 
         if threads:
-            st.markdown('<div class="sidebar-section-label">Conversations</div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="sidebar-section-label">Conversations</div>',
+                unsafe_allow_html=True,
+            )
             for item in threads:
                 is_active = item.thread_id == active_thread_id
                 if st.button(
@@ -190,22 +229,59 @@ def _render_sidebar(
                 st.query_params["thread"] = next_id
                 st.rerun()
 
-        if sources:
-            st.divider()
-            st.markdown(
-                f'<div class="sidebar-section-label">Sources ({len(sources)})</div>',
-                unsafe_allow_html=True,
+        st.divider()
+        docs = retriever.list_documents()
+        with st.expander(f"Knowledge Base ({len(docs)})", expanded=False):
+            uploader_nonce = int(st.session_state.get("kb_uploader_nonce", 0))
+            uploaded = st.file_uploader(
+                "Upload .pdf, .txt, or .md",
+                type=["pdf", "txt", "md"],
+                key=f"kb_uploader_{uploader_nonce}",
             )
-            for src in sources:
-                st.markdown(f"**[{src['id']}] {src['title']}**")
-                loc = src["location"]
-                if loc.startswith(("http://", "https://")):
-                    st.markdown(f"[{loc}]({loc})")
-                else:
-                    st.markdown(f'<div class="source-meta">{html.escape(loc)}</div>', unsafe_allow_html=True)
-                if src.get("snippet"):
-                    with st.expander("Excerpt", expanded=False):
-                        st.write(src["snippet"])
+            if st.button("Add Document", key="kb_add_btn", disabled=uploaded is None):
+                if uploaded is not None:
+                    try:
+                        kb_manager.add_document(uploaded.name, uploaded.getvalue())
+                        st.session_state.pop("kb_error", None)
+                        st.session_state["kb_uploader_nonce"] = uploader_nonce + 1
+                        st.rerun()
+                    except KnowledgeBaseError as exc:
+                        st.session_state["kb_error"] = str(exc)
+
+            kb_error = st.session_state.get("kb_error")
+            if kb_error:
+                _render_notice("Knowledge Base Error", [kb_error])
+
+            for doc in docs:
+                section_word = "section" if doc.chunk_count == 1 else "sections"
+                tier_note = " · bundled" if not doc.deletable else ""
+                st.markdown(
+                    f'<div class="source-meta"><strong>{html.escape(doc.filename)}</strong>'
+                    f" · {doc.chunk_count} {section_word}{tier_note}</div>",
+                    unsafe_allow_html=True,
+                )
+                if doc.deletable and st.button("Remove", key=f"kb_del_{doc.filename}"):
+                    try:
+                        kb_manager.delete_document(doc.filename)
+                        st.session_state.pop("kb_error", None)
+                        st.rerun()
+                    except KnowledgeBaseError as exc:
+                        st.session_state["kb_error"] = str(exc)
+
+        cited_sources, uncited_sources = partition_sources_by_citation(sources, turns)
+        if cited_sources or uncited_sources:
+            st.divider()
+            if cited_sources:
+                st.markdown(
+                    f'<div class="sidebar-section-label">Cited Sources ({len(cited_sources)})</div>',
+                    unsafe_allow_html=True,
+                )
+                for src in cited_sources:
+                    _render_source_entry(src)
+            if uncited_sources:
+                with st.expander(f"Other Retrieved ({len(uncited_sources)})", expanded=False):
+                    for src in uncited_sources:
+                        _render_source_entry(src)
 
 
 def _stream_live_turn(
@@ -306,7 +382,7 @@ def main() -> None:
     st.markdown(MONOCHROME_CSS, unsafe_allow_html=True)
 
     try:
-        settings, registry, llm = _load_runtime_resources()
+        settings, retriever, kb_manager, registry, llm = _load_runtime_resources()
         meta_store = ThreadMetadataStore(settings.checkpoint_db_path)
     except (ConfigurationError, PersistenceError) as exc:
         st.title("Research Assistant")
@@ -337,7 +413,7 @@ def main() -> None:
     sources: list[SourceRecord] = list(state_values.get("sources") or [])
     turns = extract_conversation_turns(list(state_values.get("messages") or []))
 
-    _render_sidebar(meta_store, active_thread_id, sources)
+    _render_sidebar(meta_store, retriever, kb_manager, active_thread_id, sources, turns)
 
     st.markdown("### Research Assistant")
 

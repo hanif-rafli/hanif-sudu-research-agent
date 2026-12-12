@@ -24,14 +24,14 @@ flowchart TD
 | **`planner`** | Evaluates conversation history via `with_structured_output(ResearchPlan)`, resets per-turn `step_count = 0`, and enforces `needs_research = True` on Turn 1 when no prior grounded AI response exists. |
 | **`researcher`** | Invokes Gemini with bound tool schemas (`llm.bind_tools(...)`) to select tool calls or conclude research once sufficient evidence is gathered, incrementing `step_count`. |
 | **`tools`** | Validates tool arguments with Pydantic, executes parallel `tool_calls` concurrently via `ThreadPoolExecutor`, assigns sequential citation IDs (`S1`, `S2`, ...), fences untrusted payloads, and converts tool failures into `ToolMessage(status="error")`. |
-| **`responder`** | Synthesizes a single-pass grounded response citing verified `SourceRecord` IDs and disclosing any recorded entries in `error_log`. |
+| **`responder`** | Synthesizes a single-pass grounded response, validates and hyperlinks inline `[S#]` citations via `src/citations.py`, strips hallucinated IDs, renders a deterministic `### Sources` block strictly for cited records (or omits it on zero-citation turns), and discloses any recorded entries in `error_log`. |
 
 ## Tools & Extensibility
 
 Two core tools are registered behind `ToolRegistry` (`src/tools.py`) so additional tools can be added via `ToolRegistry.register(...)` without modifying graph topology:
 
-1. **`search_knowledge_base`**: Heading-aware Markdown section chunking (`filename § Section`) ranked with `BM25Okapi` behind the `BaseRetriever` protocol (`src/retrieval.py`), indexing four manufacturing/ERP/WMS/MES reference documents in `knowledge_base/`.
-2. **`web_search`**: Keyless DuckDuckGo (`ddgs`) by default, automatically upgrading to Tavily's REST endpoint via `httpx` when `TAVILY_API_KEY` is configured, fronted by a thread-safe 5-minute `TTLCache`.
+1. **`search_knowledge_base`**: Multi-format document parser supporting `.md` (heading-aware sections), `.txt` (sentence-aligned overlapping windows), and `.pdf` (per-page text extraction via `pypdf`) ranked with `BM25Okapi` behind the `BaseRetriever` protocol (`src/retrieval.py`). Uses a two-tier storage layout: protected bundled reference documents in `knowledge_base/` and user-managed uploads in gitignored `data/user_kb/` with atomic in-memory index reloading.
+2. **`web_search`**: Keyless DuckDuckGo (`ddgs`) by default, automatically upgrading to Tavily's REST endpoint via `httpx` when `TAVILY_API_KEY` is configured, fronted by a thread-safe 5-minute `TTLCache` and URL canonicalization (`src/citations.py`).
 
 ## Fault Tolerance & Security
 
@@ -67,6 +67,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 # Optional: enables Tavily as primary web_search backend with DuckDuckGo failover
 TAVILY_API_KEY=
 CHECKPOINT_DB_PATH=data/checkpoints.db
+USER_KB_DIR=data/user_kb
 ```
 
 ## Usage
@@ -77,6 +78,8 @@ streamlit run app.py
 ```
 - Persists threads and verified sources in `data/checkpoints.db` (shared with the CLI).
 - Syncs the active thread in the URL (`?thread=<id>`) so browser refreshes restore the exact conversation, collapsed per-turn execution traces, and sidebar sources.
+- Partitions sidebar sources into **Cited Sources** (with clickable URLs and domain labels) and a collapsed **Other Retrieved** expander.
+- Includes a collapsed **Knowledge Base** sidebar panel to upload or remove `.pdf`, `.txt`, and `.md` documents in `data/user_kb/` with immediate BM25 re-indexing.
 
 ### Rich CLI
 ```bash
@@ -88,6 +91,11 @@ python cli.py --thread demo1 "How do MES and ERP integrate, and what are 2026 ma
 
 # Follow-up in a new process (Turn 2: restored from SQLite, routes planner -> responder)
 python cli.py --thread demo1 "Summarize that into 3 bullets for an operations director."
+
+# Manage local knowledge base documents (no API key required)
+python cli.py --kb-list
+python cli.py --kb-add path/to/notes.pdf
+python cli.py --kb-delete notes.pdf
 
 # List saved threads or export the compiled Mermaid diagram
 python cli.py --list-threads
@@ -102,18 +110,19 @@ hanif-sudu-research-agent/
 ├── .streamlit/config.toml     # Monochrome dark-grey and white theme configuration
 ├── app.py                     # Streamlit web interface
 ├── cli.py                     # Interactive and single-shot Rich CLI
-├── knowledge_base/            # Local ERP, WMS, MES, and autonomous agent Markdown docs
+├── knowledge_base/            # Protected bundled ERP, WMS, MES, and agent Markdown docs
 ├── src/
+│   ├── citations.py           # URL canonicalization, inline citation validation, deterministic Sources
 │   ├── config.py              # Environment settings loader and Gemini model factory
 │   ├── errors.py              # Error classification, retry backoff, and CircuitBreaker
 │   ├── graph.py               # StateGraph wiring, RetryPolicy, routers, and turn streamer
 │   ├── nodes.py               # Planner, researcher, concurrent tool executor, responder, error handlers
 │   ├── persistence.py         # Pluggable checkpointer factory (SqliteSaver/InMemorySaver) & thread store
-│   ├── retrieval.py           # BaseRetriever protocol, Markdown section parser, and BM25Retriever
+│   ├── retrieval.py           # Multi-format parser (.md/.txt/.pdf), BM25Retriever, KnowledgeBaseManager
 │   ├── security.py            # OWASP LLM01 untrusted-output fencing and payload truncation
 │   ├── state.py               # SourceRecord, ResearchPlan, and ResearchState definitions
 │   ├── tools.py               # Validated ToolRegistry, TTLCache, and core research tools
-│   └── ui_helpers.py          # Pure turn-grouping, trace formatting, and thread resolution helpers
+│   └── ui_helpers.py          # Pure turn-grouping, citation partitioning, and thread resolution helpers
 └── tests/                     # Deterministic unit and graph tests (zero live API keys required)
 ```
 

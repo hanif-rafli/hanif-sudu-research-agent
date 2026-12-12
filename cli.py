@@ -1,14 +1,16 @@
 """Interactive and single-shot Rich CLI for the LangGraph Research Assistant Agent.
 
 Supports persistent SQLite threads (``--thread``), thread listing (``--list-threads``),
-thread deletion (``--delete-thread``), step bounds (``--max-steps``), and Mermaid
-topology export (``--mermaid``), with categorized exception boundaries for configuration,
-authentication, storage, and transient runtime failures.
+thread deletion (``--delete-thread``), local knowledge-base management
+(``--kb-list``, ``--kb-add``, ``--kb-delete``), step bounds (``--max-steps``), and
+Mermaid topology export (``--mermaid``), with categorized exception boundaries for
+configuration, authentication, storage, and transient runtime failures.
 """
 
 import argparse
 import sys
 import uuid
+from pathlib import Path
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -20,7 +22,7 @@ from src.errors import ErrorCategory, classify_error
 from src.graph import build_research_graph, export_mermaid, run_research_turn
 from src.nodes import extract_message_text
 from src.persistence import PersistenceError, ThreadMetadataStore, create_checkpointer
-from src.retrieval import BM25Retriever
+from src.retrieval import BM25Retriever, KnowledgeBaseError, KnowledgeBaseManager
 from src.tools import build_default_tool_registry
 
 console = Console()
@@ -39,6 +41,23 @@ def _print_threads(meta_store: ThreadMetadataStore) -> None:
     table.add_column("Last Updated", style="green", no_wrap=True)
     for item in threads:
         table.add_row(item.thread_id, item.title, item.updated_at)
+    console.print(table)
+
+
+def _print_kb_documents(retriever: BM25Retriever) -> None:
+    """Render all indexed bundled and user knowledge-base documents as a Rich table."""
+    docs = retriever.list_documents()
+    if not docs:
+        console.print("[dim]No documents indexed in the local knowledge base.[/dim]")
+        return
+
+    table = Table(title=f"Indexed Knowledge Base Documents ({len(docs)})")
+    table.add_column("Filename", style="cyan", no_wrap=True)
+    table.add_column("Tier", style="magenta", no_wrap=True)
+    table.add_column("Format", style="white", no_wrap=True)
+    table.add_column("Sections", justify="right", style="green")
+    for doc in docs:
+        table.add_row(doc.filename, doc.source_tier, doc.extension, str(doc.chunk_count))
     console.print(table)
 
 
@@ -190,6 +209,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the compiled LangGraph Mermaid diagram and exit (no API call required).",
     )
     parser.add_argument(
+        "--kb-list",
+        action="store_true",
+        help="List all indexed bundled and user knowledge-base documents and exit.",
+    )
+    parser.add_argument(
+        "--kb-add",
+        default=None,
+        metavar="PATH",
+        help="Validate and add a local .pdf, .txt, or .md file to the user knowledge base, then exit.",
+    )
+    parser.add_argument(
+        "--kb-delete",
+        default=None,
+        metavar="FILENAME",
+        help="Delete a user-uploaded document from the user knowledge base, then exit.",
+    )
+    parser.add_argument(
         "question",
         nargs="*",
         help="Optional single-shot research question; omit to start an interactive session.",
@@ -202,7 +238,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    needs_llm = not (args.list_threads or args.delete_thread or args.mermaid)
+    needs_llm = not (
+        args.list_threads
+        or args.delete_thread
+        or args.mermaid
+        or args.kb_list
+        or args.kb_add
+        or args.kb_delete
+    )
     try:
         settings = load_settings(require_api_key=needs_llm)
     except ConfigurationError as exc:
@@ -232,7 +275,40 @@ def main(argv: list[str] | None = None) -> int:
         console.print(f"Deleted thread [cyan]{args.delete_thread}[/cyan] from SQLite.")
         return 0
 
-    retriever = BM25Retriever(settings.knowledge_base_dir)
+    retriever = BM25Retriever(settings.knowledge_base_dir, settings.user_kb_dir)
+    kb_manager = KnowledgeBaseManager(
+        settings.knowledge_base_dir,
+        settings.user_kb_dir,
+        retriever,
+    )
+
+    if args.kb_list:
+        _print_kb_documents(retriever)
+        return 0
+
+    if args.kb_add:
+        source_path = Path(args.kb_add)
+        try:
+            if not source_path.is_file():
+                raise KnowledgeBaseError(f"File not found: {source_path}")
+            summary = kb_manager.add_document(source_path.name, source_path.read_bytes())
+        except (KnowledgeBaseError, OSError) as exc:
+            console.print(Panel(str(exc), title="Knowledge Base Error", border_style="red"))
+            return 1
+        console.print(
+            f"Added [cyan]{summary.filename}[/cyan] ({summary.chunk_count} sections indexed)."
+        )
+        return 0
+
+    if args.kb_delete:
+        try:
+            kb_manager.delete_document(args.kb_delete)
+        except KnowledgeBaseError as exc:
+            console.print(Panel(str(exc), title="Knowledge Base Error", border_style="red"))
+            return 1
+        console.print(f"Deleted user document [cyan]{args.kb_delete}[/cyan] from knowledge base.")
+        return 0
+
     registry = build_default_tool_registry(
         retriever,
         tavily_api_key=settings.tavily_api_key,

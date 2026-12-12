@@ -14,6 +14,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.db")
 DEFAULT_KB_DIR = Path("knowledge_base")
+DEFAULT_USER_KB_DIR = Path("data/user_kb")
 DEFAULT_MAX_STEPS = 4
 DEFAULT_TOOL_CACHE_TTL_SECONDS = 300.0
 DEFAULT_TOOL_TIMEOUT_SECONDS = 10.0
@@ -45,6 +46,7 @@ class Settings:
     tavily_api_key: str | None = None
     checkpoint_db_path: Path = DEFAULT_CHECKPOINT_DB
     knowledge_base_dir: Path = DEFAULT_KB_DIR
+    user_kb_dir: Path = DEFAULT_USER_KB_DIR
     max_steps: int = DEFAULT_MAX_STEPS
     tool_cache_ttl_seconds: float = DEFAULT_TOOL_CACHE_TTL_SECONDS
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS
@@ -98,6 +100,11 @@ def load_settings(env_file: Path | None = None, *, require_api_key: bool = True)
     if not kb_dir.is_absolute():
         kb_dir = root / kb_dir
 
+    raw_user_kb_dir = (os.getenv("USER_KB_DIR") or str(DEFAULT_USER_KB_DIR)).strip()
+    user_kb_dir = Path(raw_user_kb_dir)
+    if not user_kb_dir.is_absolute():
+        user_kb_dir = root / user_kb_dir
+
     max_steps = int(os.getenv("MAX_STEPS") or DEFAULT_MAX_STEPS)
     cache_ttl = float(os.getenv("TOOL_CACHE_TTL_SECONDS") or DEFAULT_TOOL_CACHE_TTL_SECONDS)
     tool_timeout = float(os.getenv("TOOL_TIMEOUT_SECONDS") or DEFAULT_TOOL_TIMEOUT_SECONDS)
@@ -108,6 +115,7 @@ def load_settings(env_file: Path | None = None, *, require_api_key: bool = True)
         tavily_api_key=tavily_key,
         checkpoint_db_path=db_path,
         knowledge_base_dir=kb_dir,
+        user_kb_dir=user_kb_dir,
         max_steps=max(1, max_steps),
         tool_cache_ttl_seconds=max(0.0, cache_ttl),
         tool_timeout_seconds=max(1.0, tool_timeout),
