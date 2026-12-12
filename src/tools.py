@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import ddgs.exceptions as ddgs_exc
 import httpx
 from ddgs import DDGS
 from langchain_core.tools import BaseTool, tool
@@ -339,9 +340,21 @@ def build_default_tool_registry(
         return ToolExecutionResult(content="\n\n".join(blocks), sources=sources)
 
     def _call_ddgs(query: str, max_results: int) -> list[dict[str, str]]:
+        def _invoke() -> list[dict[str, str]]:
+            try:
+                return run_ddgs(query, max_results, timeout_seconds)
+            except ddgs_exc.DDGSException as exc:
+                # ddgs v9 raises DDGSException("No results found.") on empty matches rather
+                # than returning []. Normalize that exact case to [] so zero-hit queries do
+                # not log false upstream errors or trip the circuit breaker.
+                if not isinstance(exc, (ddgs_exc.RatelimitException, ddgs_exc.TimeoutException)):
+                    if str(exc).strip().lower().rstrip(".") == "no results found":
+                        return []
+                raise
+
         return ddgs_cb.call(
             lambda: retry_with_backoff(
-                lambda: run_ddgs(query, max_results, timeout_seconds),
+                _invoke,
                 max_attempts=max_tool_retries,
                 sleep_fn=sleep_fn,
             )

@@ -335,7 +335,6 @@ def main() -> None:
         return
 
     sources: list[SourceRecord] = list(state_values.get("sources") or [])
-    error_log: list[str] = list(state_values.get("error_log") or [])
     turns = extract_conversation_turns(list(state_values.get("messages") or []))
 
     _render_sidebar(meta_store, active_thread_id, sources)
@@ -353,9 +352,8 @@ def main() -> None:
                     else:
                         st.write("No external tools executed on this turn.")
                 st.markdown(turn.assistant_text)
-
-    if error_log:
-        _render_notice("Runtime Warnings / Errors", error_log)
+                if turn.turn_errors:
+                    _render_notice("Runtime Warnings / Errors", list(turn.turn_errors))
 
     prompt = st.chat_input("Ask a research question...")
     if prompt and prompt.strip():
