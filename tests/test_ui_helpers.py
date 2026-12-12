@@ -53,7 +53,7 @@ def test_extract_conversation_turns_groups_research_and_shortcut_turns() -> None
 
 
 def test_extract_conversation_turns_flags_recovered_tool_errors() -> None:
-    """ToolMessage with status='error' marks had_tool_errors=True in the formatted trace label."""
+    """Tool errors attach strictly to the failing turn and do not leak onto later clean turns."""
     messages = [
         HumanMessage(content="Check WMS KPIs and live news."),
         AIMessage(
@@ -63,15 +63,25 @@ def test_extract_conversation_turns_flags_recovered_tool_errors() -> None:
                 {"id": "c2", "name": "search_knowledge_base", "args": {"query": "WMS KPIs"}},
             ],
         ),
-        ToolMessage(content="Rate limit", name="web_search", tool_call_id="c1", status="error"),
+        ToolMessage(
+            content="<tool_error>\n[TRANSIENT] web_search: RatelimitException: 429\nGuidance: Retry later.\n</tool_error>",
+            name="web_search",
+            tool_call_id="c1",
+            status="error",
+        ),
         ToolMessage(content="KB excerpt", name="search_knowledge_base", tool_call_id="c2", status="success"),
         AIMessage(content="Fallback synthesis grounded in local KB."),
+        HumanMessage(content="Summarize that in one sentence."),
+        AIMessage(content="WMS tracks order fill rate and inventory accuracy."),
     ]
 
     turns = extract_conversation_turns(messages)
-    assert len(turns) == 1
+    assert len(turns) == 2
     assert turns[0].had_tool_errors is True
+    assert turns[0].turn_errors == ("[TRANSIENT] web_search: RatelimitException: 429",)
     assert "[tool error recovered]" in format_trace_label(turns[0])
+    assert turns[1].had_tool_errors is False
+    assert turns[1].turn_errors == ()
 
 
 def test_resolve_active_thread_id_respects_query_param_and_history() -> None:

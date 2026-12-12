@@ -162,6 +162,31 @@ def test_web_search_tavily_failure_automatically_falls_back_to_ddgs() -> None:
     assert res.error is not None and "[UPSTREAM_FAILOVER]" in res.error
 
 
+def test_web_search_normalizes_ddgs_no_results_exception_to_empty() -> None:
+    """DDGSException('No results found.') returns an empty-result message without tripping breaker."""
+    kb_dir = Path(__file__).resolve().parent.parent / "knowledge_base"
+    breaker = CircuitBreaker("duckduckgo_search", failure_threshold=2, cooldown_seconds=60.0)
+
+    def empty_ddgs(*_args):
+        raise ddgs_exc.DDGSException("No results found.")
+
+    registry = build_default_tool_registry(
+        BM25Retriever(kb_dir),
+        max_tool_retries=1,
+        ddgs_breaker=breaker,
+        ddgs_search_fn=empty_ddgs,
+        sleep_fn=lambda _s: None,
+    )
+
+    for idx in range(3):
+        result = registry.execute("web_search", {"query": f"very obscure query {idx}"})
+        assert result.sources == []
+        assert result.error is None
+        assert "No web search results matched" in result.content
+
+    assert breaker.is_open is False
+
+
 def test_web_search_circuit_breaker_opens_after_repeated_outages() -> None:
     """Consecutive DuckDuckGo failures open the circuit breaker and fast-fail subsequent calls."""
     kb_dir = Path(__file__).resolve().parent.parent / "knowledge_base"

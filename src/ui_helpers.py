@@ -24,6 +24,7 @@ class TurnView:
         had_tool_errors: ``True`` if any ``ToolMessage`` in this turn carried ``status="error"``.
         used_research: ``True`` if the turn executed ``researcher_node`` rather than taking
             the direct ``planner -> responder`` shortcut.
+        turn_errors: Concise diagnostic error summaries recorded during this turn only.
     """
 
     user_text: str
@@ -31,6 +32,19 @@ class TurnView:
     tools_called: tuple[str, ...]
     had_tool_errors: bool
     used_research: bool
+    turn_errors: tuple[str, ...] = ()
+
+
+def _extract_tool_error_summary(raw_content: str) -> str:
+    """Extract the concise diagnostic summary line from a fenced ``<tool_error>`` payload."""
+    for line in raw_content.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned in {"<tool_error>", "</tool_error>"}:
+            continue
+        if cleaned.startswith("Guidance:"):
+            continue
+        return cleaned
+    return "Tool execution failed."
 
 
 def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
@@ -51,6 +65,7 @@ def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
     current_user: str | None = None
     ai_text_messages: list[str] = []
     tools_seen: list[str] = []
+    turn_errors: list[str] = []
     had_tool_errors = False
     saw_tool_activity = False
 
@@ -68,6 +83,7 @@ def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
                 tools_called=tuple(tools_seen),
                 had_tool_errors=had_tool_errors,
                 used_research=used_research,
+                turn_errors=tuple(turn_errors),
             )
         )
 
@@ -77,6 +93,7 @@ def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
             current_user = extract_message_text(msg.content).strip()
             ai_text_messages = []
             tools_seen = []
+            turn_errors = []
             had_tool_errors = False
             saw_tool_activity = False
             continue
@@ -91,6 +108,9 @@ def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
                 tools_seen.append(tool_name)
             if getattr(msg, "status", "success") == "error":
                 had_tool_errors = True
+                summary = _extract_tool_error_summary(extract_message_text(msg.content))
+                if summary not in turn_errors:
+                    turn_errors.append(summary)
             continue
 
         if isinstance(msg, AIMessage) or msg.type == "ai":
