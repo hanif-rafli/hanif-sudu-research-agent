@@ -19,6 +19,7 @@ from ddgs import DDGS
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field, field_validator
 
+from src.citations import canonicalize_url
 from src.errors import CircuitBreaker, classify_error, retry_with_backoff
 from src.retrieval import BaseRetriever
 from src.security import fence_untrusted, truncate_text
@@ -407,7 +408,7 @@ def build_default_tool_registry(
         sources: list[SourceRecord] = []
         for item in results:
             title = item["title"]
-            url = item["url"]
+            url = canonicalize_url(item["url"])
             snippet = truncate_text(item["snippet"], max_chars=DEFAULT_MAX_SNIPPET_CHARS)
             sources.append(
                 SourceRecord(

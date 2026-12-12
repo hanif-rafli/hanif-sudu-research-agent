@@ -9,8 +9,10 @@ from dataclasses import dataclass
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from src.citations import extract_cited_ids
 from src.nodes import extract_message_text
 from src.persistence import ThreadMetadata
+from src.state import SourceRecord
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,7 @@ class TurnView:
         used_research: ``True`` if the turn executed ``researcher_node`` rather than taking
             the direct ``planner -> responder`` shortcut.
         turn_errors: Concise diagnostic error summaries recorded during this turn only.
+        cited_source_ids: Unique ``S#`` citation identifiers referenced in ``assistant_text``.
     """
 
     user_text: str
@@ -33,6 +36,7 @@ class TurnView:
     had_tool_errors: bool
     used_research: bool
     turn_errors: tuple[str, ...] = ()
+    cited_source_ids: tuple[str, ...] = ()
 
 
 def _extract_tool_error_summary(raw_content: str) -> str:
@@ -84,6 +88,7 @@ def extract_conversation_turns(messages: list[BaseMessage]) -> list[TurnView]:
                 had_tool_errors=had_tool_errors,
                 used_research=used_research,
                 turn_errors=tuple(turn_errors),
+                cited_source_ids=extract_cited_ids(assistant_text),
             )
         )
 
@@ -183,3 +188,31 @@ def resolve_active_thread_id(
     if saved_threads:
         return saved_threads[0].thread_id
     return new_thread_id()
+
+
+def partition_sources_by_citation(
+    sources: list[SourceRecord],
+    turns: list[TurnView],
+) -> tuple[list[SourceRecord], list[SourceRecord]]:
+    """Split thread sources into cited vs. uncited lists while preserving order.
+
+    Args:
+        sources: All ``SourceRecord`` entries stored in ``ResearchState["sources"]``.
+        turns: Extracted conversation turns for the active thread.
+
+    Returns:
+        Two-tuple ``(cited_sources, uncited_sources)`` where ``cited_sources`` contains
+        records referenced by at least one assistant turn in ``turns``.
+    """
+    cited_ids: set[str] = set()
+    for turn in turns:
+        cited_ids.update(turn.cited_source_ids)
+
+    cited: list[SourceRecord] = []
+    uncited: list[SourceRecord] = []
+    for src in sources:
+        if src["id"] in cited_ids:
+            cited.append(src)
+        else:
+            uncited.append(src)
+    return cited, uncited

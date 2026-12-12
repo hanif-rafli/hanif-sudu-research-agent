@@ -7,10 +7,11 @@ ENV/
 .env
 .env.local
 
-# Local runtime persistence databases
+# Local runtime persistence databases and user-uploaded knowledge base files
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/user_kb/
 *.sqlite
 *.sqlite3
 

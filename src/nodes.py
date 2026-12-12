@@ -15,6 +15,7 @@ from langgraph.errors import NodeError
 from langgraph.graph import END
 from langgraph.types import Command
 
+from src.citations import finalize_response_citations, format_source_entry
 from src.errors import ErrorCategory, classify_error
 from src.security import UNTRUSTED_DATA_RULE, fence_untrusted, truncate_text
 from src.state import ResearchPlan, ResearchState, SourceRecord
@@ -396,7 +397,10 @@ def make_responder_node(llm: Any) -> Callable[[ResearchState], dict[str, Any]]:
             "history and verified tool outputs below.\n"
             "- Cite sources inline using their exact IDs (for example, [S1], [S2]).\n"
             "- Never invent URLs, filenames, or source IDs outside the verified catalog.\n"
-            "- End with a '### Sources' section listing the verified sources used.\n"
+            "- Do not append a manual Sources list; the system renders the verified Sources section "
+            "automatically from your inline citations.\n"
+            "- If the turn is purely conversational and requires no factual sources, do not insert "
+            "unrelated source IDs from earlier turns.\n"
             "- If any entries appear under Tool Errors, briefly state which tool was unavailable "
             "or degraded and clarify that the response is based on remaining verified evidence.\n"
             f"- {UNTRUSTED_DATA_RULE}\n\n"
@@ -416,12 +420,13 @@ def make_responder_node(llm: Any) -> Callable[[ResearchState], dict[str, Any]]:
             ]
         )
 
-        text = extract_message_text(final_msg.content).strip()
-        if sources and "sources" not in text.lower():
-            text = f"{text}\n\n### Sources\n{sources_catalog}"
-            final_msg = AIMessage(content=text)
-
-        return {"messages": [final_msg]}
+        raw_text = extract_message_text(final_msg.content).strip()
+        processed = finalize_response_citations(raw_text, sources)
+        update: dict[str, Any] = {"messages": [AIMessage(content=processed.text)]}
+        if processed.invalid_ids:
+            bad = ", ".join(processed.invalid_ids)
+            update["error_log"] = [f"[CITATION_SANITIZED] Removed unverified citation IDs: {bad}"]
+        return update
 
     return responder_node
 
@@ -453,7 +458,7 @@ def make_responder_error_handler() -> Callable[[ResearchState, NodeError], Comma
             "Verified evidence retrieved during this session is preserved below:\n\n"
             + "\n".join(excerpt_lines)
             + "\n\n### Sources\n"
-            + _format_sources_catalog(sources)
+            + "\n".join(format_source_entry(src) for src in sources)
         )
         return Command(
             update={
