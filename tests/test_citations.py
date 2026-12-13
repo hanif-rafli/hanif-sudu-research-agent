@@ -5,6 +5,7 @@ from src.citations import (
     extract_cited_ids,
     extract_domain,
     finalize_response_citations,
+    is_valid_http_url,
 )
 from src.state import SourceRecord
 
@@ -33,6 +34,15 @@ def _sample_sources() -> list[SourceRecord]:
             "snippet": "Retrieved but not cited in final synthesis.",
         },
     ]
+
+
+def test_is_valid_http_url_rejects_relative_redirect_tokens() -> None:
+    """Only absolute HTTP/HTTPS URLs with hostnames pass validation."""
+    assert is_valid_http_url("https://www.dataiku.com/blog/manufacturing-ai-trends-2026") is True
+    assert is_valid_http_url("http://example.com/path") is True
+    assert is_valid_http_url("/go/v1/Aez4dQ92z2yfax50IAF-F2KhDz6WIK9sdiX1") is False
+    assert is_valid_http_url("javascript:alert(1)") is False
+    assert is_valid_http_url("") is False
 
 
 def test_canonicalize_url_strips_tracking_params_fragment_and_trailing_slash() -> None:
