@@ -317,9 +317,9 @@ def _stream_live_turn(
                     visited_nodes.append(event.node)
 
                     if event.node == "planner":
-                        needs = event.update.get("needs_research")
+                        route = event.update.get("route")
                         plan = event.update.get("research_plan") or []
-                        st.write(f"planner — needs_research={needs}, sub_questions={len(plan)}")
+                        st.write(f"planner — route={route}, sub_questions={len(plan)}")
                     elif event.node == "researcher":
                         msgs = event.update.get("messages") or []
                         calls = getattr(msgs[-1], "tool_calls", None) if msgs else None

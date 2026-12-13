@@ -92,9 +92,9 @@ def _execute_turn(
 
                 detail = ""
                 if event.node == "planner":
-                    needs = event.update.get("needs_research")
+                    route = event.update.get("route")
                     plan_len = len(event.update.get("research_plan") or [])
-                    detail = f"needs_research={needs}, sub_questions={plan_len}"
+                    detail = f"route={route}, sub_questions={plan_len}"
                 elif event.node == "researcher":
                     msgs = event.update.get("messages") or []
                     calls = getattr(msgs[-1], "tool_calls", None) if msgs else None
@@ -140,7 +140,9 @@ def _execute_turn(
     snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
     values = snapshot.values or {}
     all_sources = values.get("sources") or []
-    all_errors = [*(values.get("error_log") or []), *recursion_warning]
+    error_log = values.get("error_log") or []
+    turn_err_start = max(0, min(values.get("turn_error_start_idx", 0), len(error_log)))
+    all_errors = [*error_log[turn_err_start:], *recursion_warning]
     total_messages = len(values.get("messages") or [])
 
     console.print(

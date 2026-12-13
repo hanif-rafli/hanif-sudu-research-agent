@@ -55,8 +55,8 @@ class TraceEvent:
 
 
 def route_after_planner(state: ResearchState) -> Literal["researcher", "responder"]:
-    """Route to ``researcher`` when new retrieval is required, else shortcut to ``responder``."""
-    return "researcher" if state.get("needs_research", True) else "responder"
+    """Route to ``researcher`` only when ``planner`` selected ``'research'``."""
+    return "researcher" if state.get("route", "research") == "research" else "responder"
 
 
 def route_after_researcher(state: ResearchState) -> Literal["tools", "responder"]:

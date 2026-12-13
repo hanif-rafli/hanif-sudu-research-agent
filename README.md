@@ -11,8 +11,8 @@ The agent accepts research topics, decomposes queries into structured sub-questi
 ```mermaid
 flowchart TD
     START([START]) --> planner["planner<br/>Structured ResearchPlan + Turn-1 Guard"]
-    planner -->|"needs_research = True"| researcher["researcher<br/>Bound tool calling + step counter"]
-    planner -->|"needs_research = False"| responder["responder<br/>Single-pass grounded synthesis"]
+    planner -->|"route == 'research'"| researcher["researcher<br/>Bounded context window + bound tools"]
+    planner -->|"route in {'answer_from_history', 'conversational_or_clarify'}"| responder["responder<br/>Route-aware grounded synthesis"]
     researcher -->|"tool_calls AND step_count < max_steps"| tools["tools<br/>Concurrent ThreadPoolExecutor"]
     tools --> researcher
     researcher -->|"No tool_calls OR step_count >= max_steps"| responder
@@ -21,10 +21,10 @@ flowchart TD
 
 | Node | Responsibility |
 | :--- | :--- |
-| **`planner`** | Evaluates conversation history via `with_structured_output(ResearchPlan)`, resets per-turn `step_count = 0`, and enforces `needs_research = True` on Turn 1 when no prior grounded AI response exists. |
-| **`researcher`** | Invokes Gemini with bound tool schemas (`llm.bind_tools(...)`) to select tool calls or conclude research once sufficient evidence is gathered, incrementing `step_count`. |
+| **`planner`** | Evaluates conversation history via `with_structured_output(ResearchPlan)` into one of three routes (`research`, `answer_from_history`, `conversational_or_clarify`), records `turn_error_start_idx` to isolate per-turn error disclosure, resets `step_count = 0`, and overrides `answer_from_history` to `research` on Turn 1 when no prior grounded AI response exists. |
+| **`researcher`** | Slices prior history via `build_researcher_messages()` (keeping recent prior user/assistant turns without stale tool payloads while preserving the active turn verbatim), invokes Gemini with bound tool schemas (`llm.bind_tools(...)`), and increments `step_count`. |
 | **`tools`** | Validates tool arguments with Pydantic, executes parallel `tool_calls` concurrently via `ThreadPoolExecutor`, assigns sequential citation IDs (`S1`, `S2`, ...), fences untrusted payloads, and converts tool failures into `ToolMessage(status="error")`. |
-| **`responder`** | Synthesizes a single-pass grounded response, validates and hyperlinks inline `[S#]` citations via `src/citations.py`, strips hallucinated IDs, renders a deterministic `### Sources` block strictly for cited records (or omits it on zero-citation turns), and discloses any recorded entries in `error_log`. |
+| **`responder`** | Synthesizes a single-pass route-aware response, validates and hyperlinks inline `[S#]` citations via `src/citations.py`, strips hallucinated IDs, renders a deterministic `### Sources` block strictly for cited records (or omits it on zero-citation turns), and discloses strictly current-turn errors (`error_log[turn_error_start_idx:]`). |
 
 ## Tools & Extensibility
 
