@@ -1,11 +1,18 @@
-langgraph>=0.4.0
-langchain-core>=0.3.0
-langchain-google-genai>=2.1.0
-langgraph-checkpoint-sqlite>=2.0.0
-ddgs>=9.0.0
+# Core LangGraph & LangChain runtime
+langgraph>=1.3.0,<2.0.0
+langgraph-checkpoint-sqlite>=3.0.0,<4.0.0
+langchain-core>=1.9.0,<2.0.0
+langchain-google-genai>=4.0.0,<5.0.0
+google-genai>=3.7.0,<4.0.0
+
+# Search, HTTP client, and multi-format document retrieval
+ddgs>=9.0.0,<10.0.0
+httpx>=0.27.0,<1.0.0
 rank-bm25>=0.2.2
 pypdf>=5.0.0
-pydantic>=2.7.4
+
+# Validation, configuration, and user interfaces
+pydantic>=2.12.5,<3.0.0
 python-dotenv>=1.0.0
 streamlit>=1.40.0
 rich>=13.9.0
