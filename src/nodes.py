@@ -18,11 +18,12 @@ from langgraph.types import Command
 from src.citations import finalize_response_citations, format_source_entry
 from src.errors import ErrorCategory, classify_error
 from src.security import UNTRUSTED_DATA_RULE, fence_untrusted, truncate_text
-from src.state import ResearchPlan, ResearchState, SourceRecord
+from src.state import PlannerRoute, ResearchPlan, ResearchState, SourceRecord
 from src.tools import ToolExecutionResult, ToolRegistry
 
 DEFAULT_MAX_TRANSCRIPT_MESSAGES = 16
 DEFAULT_MAX_MESSAGE_CHARS = 2200
+DEFAULT_MAX_RESEARCHER_PRIOR_TURNS = 4
 
 
 def extract_message_text(content: object) -> str:
@@ -72,6 +73,76 @@ def format_transcript(
     return "\n\n".join(rendered)
 
 
+def build_researcher_messages(
+    messages: list[BaseMessage],
+    *,
+    max_prior_turns: int = DEFAULT_MAX_RESEARCHER_PRIOR_TURNS,
+    max_chars_per_message: int = DEFAULT_MAX_MESSAGE_CHARS,
+) -> list[BaseMessage]:
+    """Construct a bounded, tool-call-valid message window for ``researcher_node``.
+
+    Retains at most ``max_prior_turns`` completed prior ``(HumanMessage, final AIMessage)``
+    pairs (stripping stale intermediate ``AIMessage(tool_calls)`` and raw ``ToolMessage``
+    payloads from earlier turns), followed by the entire active turn verbatim from the
+    latest ``HumanMessage`` onward so function-call/function-response pairing remains intact.
+
+    Args:
+        messages: Full chronological message list from ``ResearchState["messages"]``.
+        max_prior_turns: Maximum number of prior conversation turns to retain before the
+            active turn.
+        max_chars_per_message: Maximum characters retained per prior human/AI message.
+
+    Returns:
+        Bounded list of ``BaseMessage`` instances suitable for ``llm.bind_tools(...)``.
+    """
+    last_human_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].type == "human":
+            last_human_idx = idx
+            break
+
+    if last_human_idx <= 0:
+        return list(messages)
+
+    prior_messages = messages[:last_human_idx]
+    active_turn = list(messages[last_human_idx:])
+
+    prior_turns: list[list[BaseMessage]] = []
+    current_user: str | None = None
+    last_ai_text: str | None = None
+
+    def flush_prior() -> None:
+        if current_user is None:
+            return
+        pair: list[BaseMessage] = [
+            HumanMessage(content=truncate_text(current_user, max_chars=max_chars_per_message))
+        ]
+        if last_ai_text:
+            pair.append(
+                AIMessage(content=truncate_text(last_ai_text, max_chars=max_chars_per_message))
+            )
+        prior_turns.append(pair)
+
+    for msg in prior_messages:
+        if msg.type == "human":
+            flush_prior()
+            current_user = extract_message_text(msg.content).strip()
+            last_ai_text = None
+        elif msg.type == "ai" and current_user is not None:
+            text = extract_message_text(msg.content).strip()
+            if text:
+                last_ai_text = text
+
+    flush_prior()
+
+    if max_prior_turns <= 0:
+        kept_prior: list[BaseMessage] = []
+    else:
+        kept_prior = [msg for pair in prior_turns[-max_prior_turns:] for msg in pair]
+
+    return [*kept_prior, *active_turn]
+
+
 def _latest_human_text(messages: list[BaseMessage]) -> str:
     """Return the text of the most recent ``HumanMessage`` in ``messages``."""
     for msg in reversed(messages):
@@ -102,8 +173,10 @@ def make_planner_node(llm: Any) -> Callable[[ResearchState], dict[str, Any]]:
     exhausted retry failures are recovered by ``make_planner_error_handler``.
 
     State mutations:
-        - Sets ``needs_research`` (enforced to ``True`` on Turn 1 when no prior AI reply exists).
+        - Sets ``route`` (overriding ``"answer_from_history"`` to ``"research"`` on Turn 1
+          when no prior grounded AI reply exists).
         - Sets ``research_plan`` and ``planner_reasoning``.
+        - Records ``turn_error_start_idx`` to scope error disclosure strictly to this turn.
         - Resets per-turn ``step_count`` to ``0`` so prior turn counts do not carry over.
         - Preserves ``max_steps``.
     """
@@ -116,42 +189,52 @@ def make_planner_node(llm: Any) -> Callable[[ResearchState], dict[str, Any]]:
             msg.type == "ai" and bool(extract_message_text(msg.content).strip())
             for msg in messages
         )
+        turn_error_start_idx = len(state.get("error_log", []))
 
         plan: ResearchPlan = planner_llm.invoke(
             [
                 SystemMessage(
                     content=(
                         "You are the planning module of a grounded research assistant. "
-                        "Inspect the conversation transcript and the latest HUMAN message. "
-                        "Never skip research on factual questions by relying on pretraining memory: "
-                        "set needs_research=True whenever new factual information, verification, "
-                        "or source retrieval is needed. "
-                        "Set needs_research=False ONLY when a prior AI message in the transcript "
+                        "Inspect the conversation transcript and the latest HUMAN message, "
+                        "then select exactly one route:\n"
+                        "- 'research': required whenever the user asks a factual, technical, "
+                        "domain, or comparison question that needs verification via local docs "
+                        "or web search. Never rely on pretraining memory for factual answers.\n"
+                        "- 'answer_from_history': ONLY when a prior AI message in the transcript "
                         "already contains all required facts and the latest HUMAN message merely "
-                        "asks to summarize, reformat, translate, or clarify that earlier answer."
+                        "asks to summarize, reformat, translate, or clarify that earlier answer.\n"
+                        "- 'conversational_or_clarify': ONLY for greetings, capability/meta "
+                        "questions, acknowledgements, or underspecified prompts requiring a "
+                        "clarifying question rather than factual claims."
                     )
                 ),
                 HumanMessage(content=transcript),
             ]
         )
 
-        # Deterministic invariant: Turn 1 has no prior grounded AI answer and must always
-        # invoke the research path rather than answering directly from pretraining weights.
-        needs_research = True if not has_prior_ai_answer else bool(plan.needs_research)
-        sub_questions = list(plan.sub_questions)
-        if needs_research and not sub_questions:
+        # Deterministic invariant: Turn 1 has no prior grounded AI answer, so an attempt
+        # to reuse history must be upgraded to 'research'. Genuine conversational or
+        # clarification turns may still bypass researcher directly to responder.
+        route: PlannerRoute = plan.route
+        if route == "answer_from_history" and not has_prior_ai_answer:
+            route = "research"
+
+        sub_questions = list(plan.sub_questions) if route == "research" else []
+        if route == "research" and not sub_questions:
             latest = _latest_human_text(messages)
             if latest:
                 sub_questions = [latest]
 
         return {
-            "needs_research": needs_research,
+            "route": route,
             "research_plan": sub_questions,
             "planner_reasoning": plan.reasoning or (
                 "Initial turn requires tool-grounded retrieval."
-                if not has_prior_ai_answer
-                else "Routing decision produced by planner."
+                if route == "research" and not has_prior_ai_answer
+                else f"Routing decision '{route}' produced by planner."
             ),
+            "turn_error_start_idx": turn_error_start_idx,
             "step_count": 0,
             "max_steps": state.get("max_steps", 4),
         }
@@ -173,17 +256,20 @@ def make_planner_error_handler() -> Callable[[ResearchState, NodeError], Command
             raise error.error
 
         latest = _latest_human_text(state.get("messages", []))
-        needs_research = bool(latest)
+        route: PlannerRoute = "research" if latest else "conversational_or_clarify"
+        # Capture index prior to appending [PLANNER_FALLBACK] so responder discloses it on this turn.
+        turn_error_start_idx = len(state.get("error_log", []))
         return Command(
             update={
-                "needs_research": needs_research,
+                "route": route,
                 "research_plan": [latest] if latest else [],
                 "planner_reasoning": "Deterministic fallback plan used after planner failure.",
+                "turn_error_start_idx": turn_error_start_idx,
                 "step_count": 0,
                 "max_steps": state.get("max_steps", 4),
                 "error_log": [f"[PLANNER_FALLBACK] ({classified.category}) {classified.summary}"],
             },
-            goto="researcher" if needs_research else "responder",
+            goto="researcher" if route == "research" else "responder",
         )
 
     return planner_error_handler
@@ -224,7 +310,8 @@ def make_researcher_node(
             f"- {UNTRUSTED_DATA_RULE}"
         )
 
-        ai_msg = researcher_llm.invoke([SystemMessage(content=system_prompt), *state["messages"]])
+        bounded_messages = build_researcher_messages(state.get("messages", []))
+        ai_msg = researcher_llm.invoke([SystemMessage(content=system_prompt), *bounded_messages])
         return {
             "messages": [ai_msg],
             "step_count": step_count + 1,
@@ -385,22 +472,43 @@ def make_responder_node(llm: Any) -> Callable[[ResearchState], dict[str, Any]]:
     """
 
     def responder_node(state: ResearchState) -> dict[str, Any]:
+        route: PlannerRoute = state.get("route", "research")
         sources = state.get("sources", [])
-        error_log = state.get("error_log", [])
+        all_errors = state.get("error_log", [])
+        turn_start = max(0, min(state.get("turn_error_start_idx", 0), len(all_errors)))
+        turn_errors = all_errors[turn_start:]
+
         sources_catalog = _format_sources_catalog(sources)
-        errors_block = "\n".join(f"- {entry}" for entry in error_log) or "None"
+        errors_block = "\n".join(f"- {entry}" for entry in turn_errors) or "None"
         transcript = format_transcript(state.get("messages", []))
+
+        if route == "conversational_or_clarify":
+            route_guidance = (
+                "Turn mode: conversational_or_clarify. Reply concisely to the user's greeting, "
+                "capability/meta question, or ask a focused clarifying question. Do not fabricate "
+                "factual claims and do not attach unrelated source IDs from prior turns."
+            )
+        elif route == "answer_from_history":
+            route_guidance = (
+                "Turn mode: answer_from_history. Answer using facts already verified in the "
+                "conversation transcript below and retain the corresponding [S#] citations "
+                "whenever restating grounded claims."
+            )
+        else:
+            route_guidance = (
+                "Turn mode: research. Synthesize a thorough, well-structured answer grounded "
+                "in the verified tool outputs and catalog below."
+            )
 
         system_prompt = (
             "You are the final response module of a grounded research assistant. "
             "Answer the latest HUMAN question clearly and directly using ONLY the conversation "
             "history and verified tool outputs below.\n"
+            f"- {route_guidance}\n"
             "- Cite sources inline using their exact IDs (for example, [S1], [S2]).\n"
             "- Never invent URLs, filenames, or source IDs outside the verified catalog.\n"
             "- Do not append a manual Sources list; the system renders the verified Sources section "
             "automatically from your inline citations.\n"
-            "- If the turn is purely conversational and requires no factual sources, do not insert "
-            "unrelated source IDs from earlier turns.\n"
             "- If any entries appear under Tool Errors, briefly state which tool was unavailable "
             "or degraded and clarify that the response is based on remaining verified evidence.\n"
             f"- {UNTRUSTED_DATA_RULE}\n\n"

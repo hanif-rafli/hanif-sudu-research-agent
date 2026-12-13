@@ -12,12 +12,12 @@ import ddgs.exceptions as ddgs_exc
 import langchain_google_genai.chat_models as lc_genai
 import pytest
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.types import RetryPolicy
 
 from src.errors import is_transient_llm_error
 from src.graph import build_research_graph, export_mermaid, run_research_turn
-from src.nodes import extract_message_text
+from src.nodes import build_researcher_messages, extract_message_text
 from src.persistence import ThreadMetadataStore, create_checkpointer
 from src.retrieval import BM25Retriever
 from src.state import ResearchPlan
@@ -88,11 +88,11 @@ def _make_registry(ddgs_fn: Callable[[str, int, float], list[dict[str, str]]] | 
 
 
 def test_turn1_mandatory_research_guard_and_parallel_tools() -> None:
-    """Turn 1 enforces research even if planner proposes False, executes both tools, and cites sources."""
+    """Turn 1 upgrades answer_from_history to research, executes both tools, and cites sources."""
     researcher_calls = 0
 
     def planner_fn(_msgs):
-        return ResearchPlan(needs_research=False, sub_questions=[], reasoning="Attempted skip.")
+        return ResearchPlan(route="answer_from_history", sub_questions=[], reasoning="Attempted skip.")
 
     def researcher_fn(_msgs):
         nonlocal researcher_calls
@@ -130,7 +130,7 @@ def test_turn1_mandatory_research_guard_and_parallel_tools() -> None:
         assert [e.node for e in events] == ["planner", "researcher", "tools", "researcher", "responder"]
 
         state = graph.get_state({"configurable": {"thread_id": "t-parallel"}}).values
-        assert state["needs_research"] is True
+        assert state["route"] == "research"
         assert {s["tool"] for s in state["sources"]} == {"search_knowledge_base", "web_search"}
         final_text = extract_message_text(state["messages"][-1].content)
         assert "### Sources" in final_text
@@ -145,7 +145,7 @@ def test_real_ddgs_ratelimit_fallback_emits_error_tool_message_and_uses_kb() -> 
         raise ddgs_exc.RatelimitException("429 DuckDuckGo rate limit")
 
     def planner_fn(_msgs):
-        return ResearchPlan(needs_research=True, sub_questions=["WMS KPIs", "Web trends"])
+        return ResearchPlan(route="research", sub_questions=["WMS KPIs", "Web trends"])
 
     def researcher_fn(_msgs):
         nonlocal pass_count
@@ -189,7 +189,7 @@ def test_langgraph_retry_policy_retries_transient_rate_limit_but_not_auth_error(
         planner_attempts += 1
         if planner_attempts == 1:
             raise lc_genai.GoogleRateLimitError("429 temporary burst")
-        return ResearchPlan(needs_research=True, sub_questions=["ERP modules"])
+        return ResearchPlan(route="research", sub_questions=["ERP modules"])
 
     def researcher_fn(_msgs):
         return AIMessage(content="Ready to answer.")
@@ -267,7 +267,7 @@ def test_unknown_tool_and_invalid_tool_args_return_error_tool_messages() -> None
     pass_count = 0
 
     def planner_fn(_msgs):
-        return ResearchPlan(needs_research=True, sub_questions=["Check OEE"])
+        return ResearchPlan(route="research", sub_questions=["Check OEE"])
 
     def researcher_fn(_msgs):
         nonlocal pass_count
@@ -317,7 +317,7 @@ def test_responder_degrades_to_source_excerpts_when_final_llm_call_fails() -> No
     pass_count = 0
 
     def planner_fn(_msgs):
-        return ResearchPlan(needs_research=True, sub_questions=["MES overview"])
+        return ResearchPlan(route="research", sub_questions=["MES overview"])
 
     def researcher_fn(_msgs):
         nonlocal pass_count
@@ -356,7 +356,7 @@ def test_max_steps_bound_and_recursion_limit_guard() -> None:
     """max_steps terminates tool loops cleanly, and tight recursion_limit yields recursion_guard."""
 
     def planner_fn(_msgs):
-        return ResearchPlan(needs_research=True, sub_questions=["Loop test"])
+        return ResearchPlan(route="research", sub_questions=["Loop test"])
 
     def looping_researcher(_msgs):
         return AIMessage(
@@ -393,7 +393,7 @@ def test_cross_restart_sqlite_persistence_and_turn2_shortcut(tmp_path: Path) -> 
     pass_count = 0
 
     def planner_t1(_msgs):
-        return ResearchPlan(needs_research=True, sub_questions=["ERP and MES roles"])
+        return ResearchPlan(route="research", sub_questions=["ERP and MES roles"])
 
     def researcher_t1(_msgs):
         nonlocal pass_count
@@ -419,7 +419,11 @@ def test_cross_restart_sqlite_persistence_and_turn2_shortcut(tmp_path: Path) -> 
         meta_store.upsert_thread("session-42", "How do ERP and MES interact?")
 
     def planner_t2(_msgs):
-        return ResearchPlan(needs_research=False, sub_questions=[], reasoning="Formatting prior answer.")
+        return ResearchPlan(
+            route="answer_from_history",
+            sub_questions=[],
+            reasoning="Formatting prior answer.",
+        )
 
     def researcher_should_not_run(_msgs):
         raise AssertionError("researcher_node should not execute when Turn 2 shortcuts to responder")
@@ -469,8 +473,8 @@ def test_responder_citation_postprocessing_url_dedup_and_zero_citation_turn() ->
         # Turn 1 researches; Turn 2 shortcuts conversationally.
         user_turns = [m for m in msgs if m.type == "human"]
         if len(user_turns) <= 1 and "Just confirm" not in extract_message_text(msgs[-1].content):
-            return ResearchPlan(needs_research=True, sub_questions=["ERP trends"])
-        return ResearchPlan(needs_research=False, sub_questions=[])
+            return ResearchPlan(route="research", sub_questions=["ERP trends"])
+        return ResearchPlan(route="conversational_or_clarify", sub_questions=[])
 
     def researcher_fn(_msgs):
         nonlocal call_idx
@@ -524,3 +528,130 @@ def test_responder_citation_postprocessing_url_dedup_and_zero_citation_turn() ->
         reply2 = extract_message_text(state2["messages"][-1].content)
         assert "### Sources" not in reply2
         assert reply2 == "Sure, let me know what topic you want next."
+
+
+def test_turn1_conversational_route_bypasses_researcher_while_history_route_is_guarded() -> None:
+    """Turn 1 conversational_or_clarify routes straight to responder; answer_from_history upgrades to research."""
+    captured_system_prompts: list[str] = []
+
+    def planner_conv(_msgs):
+        return ResearchPlan(
+            route="conversational_or_clarify",
+            sub_questions=[],
+            reasoning="Greeting / capability question.",
+        )
+
+    def researcher_forbidden(_msgs):
+        raise AssertionError("researcher_node should not run on conversational_or_clarify turns")
+
+    def responder_conv(msgs):
+        captured_system_prompts.append(extract_message_text(msgs[0].content))
+        return AIMessage(content="I can search local ERP/WMS/MES docs and live web sources.")
+
+    llm = FakeResearchLLM(
+        planner_fn=planner_conv,
+        researcher_fn=researcher_forbidden,
+        responder_fn=responder_conv,
+    )
+    with create_checkpointer("memory") as cp:
+        graph = build_research_graph(llm, _make_registry(), checkpointer=cp, llm_retry_policy=FAST_RETRY_POLICY)
+        events = list(run_research_turn(graph, "t-conv", "Hi, what can you help me with?"))
+        assert [e.node for e in events] == ["planner", "responder"]
+        state = graph.get_state({"configurable": {"thread_id": "t-conv"}}).values
+        assert state["route"] == "conversational_or_clarify"
+        assert "### Sources" not in extract_message_text(state["messages"][-1].content)
+        assert "Turn mode: conversational_or_clarify" in captured_system_prompts[0]
+
+
+def test_per_turn_error_scoping_prevents_turn1_errors_leaking_into_turn2_responder() -> None:
+    """Turn 1 tool errors are disclosed on Turn 1 only; Turn 2 responder sees Tool Errors: None."""
+    ddgs_calls = 0
+    researcher_calls = 0
+    responder_system_prompts: list[str] = []
+
+    def flaky_first_turn_ddgs(_q: str, _k: int, _t: float) -> list[dict[str, str]]:
+        nonlocal ddgs_calls
+        ddgs_calls += 1
+        raise ddgs_exc.RatelimitException("429 Turn 1 rate limit")
+
+    def planner_fn(msgs):
+        if "Summarize" in extract_message_text(msgs[-1].content):
+            return ResearchPlan(route="answer_from_history", sub_questions=[])
+        return ResearchPlan(route="research", sub_questions=["WMS KPIs", "Web trends"])
+
+    def researcher_fn(_msgs):
+        nonlocal researcher_calls
+        researcher_calls += 1
+        if researcher_calls == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "c_web", "name": "web_search", "args": {"query": "warehouse AI"}},
+                    {"id": "c_kb", "name": "search_knowledge_base", "args": {"query": "WMS order fill rate", "top_k": 1}},
+                ],
+            )
+        return AIMessage(content="KB fallback gathered.")
+
+    def responder_fn(msgs):
+        responder_system_prompts.append(extract_message_text(msgs[0].content))
+        if len(responder_system_prompts) == 1:
+            return AIMessage(content="Web search was unavailable; WMS tracks order fill rate [S1].")
+        return AIMessage(content="Summary: WMS tracks order fill rate [S1].")
+
+    llm = FakeResearchLLM(planner_fn=planner_fn, researcher_fn=researcher_fn, responder_fn=responder_fn)
+    registry = _make_registry(ddgs_fn=flaky_first_turn_ddgs)
+
+    with create_checkpointer("memory") as cp:
+        graph = build_research_graph(llm, registry, checkpointer=cp, llm_retry_policy=FAST_RETRY_POLICY)
+        list(run_research_turn(graph, "t-err-scope", "Explain WMS KPIs and live warehouse AI."))
+        list(run_research_turn(graph, "t-err-scope", "Summarize that in one line."))
+
+        assert len(responder_system_prompts) == 2
+        assert "[TRANSIENT] web_search:" in responder_system_prompts[0]
+        assert "Tool Errors Recorded:\nNone" in responder_system_prompts[1]
+
+        final_state = graph.get_state({"configurable": {"thread_id": "t-err-scope"}}).values
+        # Full thread audit log remains preserved in SQLite/checkpointer state.
+        assert len(final_state["error_log"]) == 1
+        assert final_state["turn_error_start_idx"] == 1
+
+
+def test_build_researcher_messages_strips_prior_tool_noise_and_preserves_active_turn() -> None:
+    """build_researcher_messages caps prior user/AI turns, drops old tool dumps, and keeps active turn verbatim."""
+    messages: list[BaseMessage] = []
+    for idx in range(1, 7):
+        messages.extend(
+            [
+                HumanMessage(content=f"Question {idx}"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"call_{idx}", "name": "web_search", "args": {"query": f"q{idx}"}}],
+                ),
+                ToolMessage(content=f"Huge raw web payload {idx}", name="web_search", tool_call_id=f"call_{idx}"),
+                AIMessage(content=f"Intermediate notes {idx}"),
+                AIMessage(content=f"Final grounded answer {idx}"),
+            ]
+        )
+
+    # Append active Turn 7 currently mid-tool-loop.
+    active_human = HumanMessage(content="Active Question 7")
+    active_call = AIMessage(
+        content="",
+        tool_calls=[{"id": "call_7", "name": "search_knowledge_base", "args": {"query": "OEE"}}],
+    )
+    active_tool = ToolMessage(content="Fresh KB excerpt 7", name="search_knowledge_base", tool_call_id="call_7")
+    messages.extend([active_human, active_call, active_tool])
+
+    window = build_researcher_messages(messages, max_prior_turns=2)
+
+    # Expect: Turn 5 (H + final AI), Turn 6 (H + final AI), plus verbatim Turn 7 (3 msgs) = 7 messages.
+    assert len(window) == 7
+    assert [extract_message_text(m.content) for m in window[:4]] == [
+        "Question 5",
+        "Final grounded answer 5",
+        "Question 6",
+        "Final grounded answer 6",
+    ]
+    assert all(not getattr(m, "tool_calls", None) for m in window[:4])
+    assert all(not isinstance(m, ToolMessage) for m in window[:4])
+    assert window[4:] == [active_human, active_call, active_tool]
