@@ -19,7 +19,7 @@ from ddgs import DDGS
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field, field_validator
 
-from src.citations import canonicalize_url
+from src.citations import canonicalize_url, is_valid_http_url
 from src.errors import CircuitBreaker, classify_error, retry_with_backoff
 from src.retrieval import BaseRetriever
 from src.security import fence_untrusted, truncate_text
@@ -205,17 +205,43 @@ class ToolRegistry:
         return spec.runner(validated_args)
 
 
-def _default_ddgs_search(query: str, max_results: int, timeout_seconds: float) -> list[dict[str, str]]:
-    """Query DuckDuckGo via ``ddgs`` and return normalized result dictionaries."""
-    with DDGS(timeout=int(timeout_seconds)) as client:
-        raw_results = list(client.text(query, max_results=max_results))
+def _normalize_ddgs_rows(
+    raw_results: list[dict[str, Any]],
+    max_results: int,
+) -> list[dict[str, str]]:
+    """Keep only ``ddgs`` rows carrying valid absolute HTTP/HTTPS URLs."""
     normalized: list[dict[str, str]] = []
     for item in raw_results:
         url = str(item.get("href") or item.get("url") or "").strip()
+        if not is_valid_http_url(url):
+            continue
         title = str(item.get("title") or url or "Web Result").strip()
         snippet = str(item.get("body") or item.get("snippet") or "").strip()
-        if url or snippet:
-            normalized.append({"title": title, "url": url or "unknown-url", "snippet": snippet})
+        normalized.append({"title": title, "url": url, "snippet": snippet})
+        if len(normalized) >= max_results:
+            break
+    return normalized
+
+
+def _default_ddgs_search(query: str, max_results: int, timeout_seconds: float) -> list[dict[str, str]]:
+    """Query DuckDuckGo via ``ddgs`` and return normalized results with valid HTTP/HTTPS URLs.
+
+    Filters out relative redirect paths (such as ``/go/v1/...``) emitted by some rotating
+    ``ddgs`` backends and retries once with direct-URL engines when needed.
+    """
+    fetch_count = max_results + 2
+    with DDGS(timeout=int(timeout_seconds)) as client:
+        raw_results = list(client.text(query, max_results=fetch_count))
+        normalized = _normalize_ddgs_rows(raw_results, max_results)
+        if not normalized and raw_results:
+            fallback_raw = list(
+                client.text(
+                    query,
+                    max_results=fetch_count,
+                    backend="bing,google,yahoo,duckduckgo",
+                )
+            )
+            normalized = _normalize_ddgs_rows(fallback_raw, max_results)
     return normalized
 
 
@@ -407,8 +433,10 @@ def build_default_tool_registry(
         blocks: list[str] = []
         sources: list[SourceRecord] = []
         for item in results:
-            title = item["title"]
             url = canonicalize_url(item["url"])
+            if not is_valid_http_url(url):
+                continue
+            title = item["title"]
             snippet = truncate_text(item["snippet"], max_chars=DEFAULT_MAX_SNIPPET_CHARS)
             sources.append(
                 SourceRecord(
@@ -421,6 +449,16 @@ def build_default_tool_registry(
             )
             block_text = f"Title: {title}\nURL: {url}\nSnippet:\n{item['snippet']}"
             blocks.append(fence_untrusted("web_result", block_text))
+
+        if not sources:
+            return ToolExecutionResult(
+                content=(
+                    f"No web search results with valid URLs matched query {query!r}. "
+                    "Try a shorter or broader search query."
+                ),
+                sources=[],
+                error=failover_note,
+            )
 
         result = ToolExecutionResult(
             content="\n\n".join(blocks),

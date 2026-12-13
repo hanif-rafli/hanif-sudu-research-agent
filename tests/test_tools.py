@@ -236,3 +236,36 @@ def test_tool_registry_supports_dynamic_tool_extension() -> None:
         {"availability": 0.9, "performance": 0.95, "quality": 0.99},
     )
     assert "84.64%" in result.content or "84.65%" in result.content
+
+
+def test_web_search_filters_malformed_relative_redirect_urls() -> None:
+    """web_search drops relative redirect paths such as /go/v1/... and retains valid HTTP URLs."""
+    kb_dir = Path(__file__).resolve().parent.parent / "knowledge_base"
+
+    def mixed_ddgs(_q: str, _k: int, _t: float) -> list[dict[str, str]]:
+        return [
+            {
+                "title": "Opaque Redirect Entry",
+                "url": "/go/v1/Aez4dQ92z2yfax50IAF-F2KhDz6WIK9sdiX1",
+                "snippet": "Redirect token without scheme or host.",
+            },
+            {
+                "title": "Valid Manufacturing Report",
+                "url": "https://www.dataiku.com/blog/manufacturing-ai-trends-2026/?utm_source=test",
+                "snippet": "Manufacturers shift from pilots to production agent workflows.",
+            },
+        ]
+
+    registry = build_default_tool_registry(BM25Retriever(kb_dir), ddgs_search_fn=mixed_ddgs)
+    res = registry.execute("web_search", {"query": "manufacturing AI 2026"})
+    assert len(res.sources) == 1
+    assert res.sources[0]["location"] == "https://www.dataiku.com/blog/manufacturing-ai-trends-2026"
+    assert "/go/v1/" not in res.content
+
+    def only_bad_ddgs(_q: str, _k: int, _t: float) -> list[dict[str, str]]:
+        return [{"title": "Bad", "url": "/go/v1/opaque", "snippet": "Unusable URL."}]
+
+    registry_bad = build_default_tool_registry(BM25Retriever(kb_dir), ddgs_search_fn=only_bad_ddgs)
+    empty_res = registry_bad.execute("web_search", {"query": "bad only"})
+    assert empty_res.sources == []
+    assert "valid URLs" in empty_res.content

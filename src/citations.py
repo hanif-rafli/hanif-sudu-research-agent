@@ -39,6 +39,12 @@ class CitationPostProcessResult:
     invalid_ids: tuple[str, ...]
 
 
+def is_valid_http_url(url: str) -> bool:
+    """Return ``True`` when ``url`` is an absolute HTTP/HTTPS URL with a non-empty host."""
+    parsed = urlsplit((url or "").strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname)
+
+
 def canonicalize_url(url: str) -> str:
     """Normalize HTTP/HTTPS URLs by removing fragments, tracking params, and trailing slashes.
 
