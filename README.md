@@ -6,6 +6,8 @@ A stateful, multi-turn AI Research Assistant Agent built with Python, LangGraph,
 
 The agent accepts research topics, decomposes queries into structured sub-questions, retrieves evidence from local documents and live web search in parallel, persists conversation state and verified citations across process restarts via SQLite, and handles upstream tool, validation, and model failures gracefully.
 
+For a concise two-page summary of the graph architecture, design trade-offs, future improvements, and error-handling challenges, see [Project Write Up.pdf](./Project%20Write%20Up.pdf).
+
 ## Architecture
 
 ```mermaid
@@ -110,6 +112,7 @@ hanif-sudu-research-agent/
 ├── .streamlit/config.toml     # Monochrome dark-grey and white theme configuration
 ├── app.py                     # Streamlit web interface
 ├── cli.py                     # Interactive and single-shot Rich CLI
+├── Project Write Up.pdf       # Two-page architecture, trade-offs, and challenges write-up
 ├── knowledge_base/            # Protected bundled ERP, WMS, MES, and agent Markdown docs
 ├── src/
 │   ├── citations.py           # URL canonicalization, inline citation validation, deterministic Sources
